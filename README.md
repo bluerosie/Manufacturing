@@ -21,7 +21,7 @@
 
 ```bash
 uv sync                                  # 가상환경과 패키지. uv.lock 이 생김
-unzip dataset.zip                        # dataset/ 이 생김
+unzip Dataset.zip                        # Dataset/ 이 생김
 
 uv run python main.py train              # src/model.py 의 train() 으로 카테고리별 학습. 다른 방식이면 안 써도 됨
 uv run python main.py check              # 출력 규격 검사

@@ -153,7 +153,7 @@ def evaluate(categories=None, split="val", data=None, limit=None, out=None, verb
     Args:
         categories: 생략하면 전체 카테고리. 일부만 빠르게 볼 때 넘김.
         split: "val" (학생) 또는 "test" (채점).
-        data: 데이터 폴더. 생략하면 dataset/.
+        data: 데이터 폴더. 생략하면 Dataset/.
         limit: 카테고리마다 앞의 몇 장만. 빠르게 볼 때.
         out: 이미지 점수를 저장할 csv 경로.
 

@@ -10,7 +10,7 @@
     cat.images("train")     # (n, 256, 256, 3) uint8
     cat.masks("val")        # (n, 256, 256) 0/1. 평가에만 씀
 
-`dataset/index.csv` 한 줄이 이미지 한 장임.
+`Dataset/index.csv` 한 줄이 이미지 한 장임.
 
     is_anomaly       1 이면 불량
     mask_area_pct    이미지에서 결함이 차지하는 면적 %. 정상은 0
@@ -91,10 +91,10 @@ class Category:
 
 
 class Dataset:
-    """dataset/index.csv 를 읽어 카테고리별로 나눠 줌.
+    """Dataset/index.csv 를 읽어 카테고리별로 나눠 줌.
 
     Args:
-        data: 데이터 폴더. 생략하면 dataset/.
+        data: 데이터 폴더. 생략하면 Dataset/.
         categories: 쓸 카테고리. 생략하면 전부.
     """
 

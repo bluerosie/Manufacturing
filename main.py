@@ -31,7 +31,7 @@ def main():
     ap.add_argument("--categories", nargs="+", help="대상 카테고리. 생략하면 전체")
     ap.add_argument("--split", default="val", choices=["val", "test"],
                     help="채점할 구간. 학생은 val, 채점자는 test")
-    ap.add_argument("--data", help="데이터 폴더. 생략하면 dataset/")
+    ap.add_argument("--data", help="데이터 폴더. 생략하면 Dataset/")
     ap.add_argument("--limit", type=int, help="카테고리당 앞의 몇 장만 씀")
     ap.add_argument("--out", help="이미지 점수를 저장할 csv 경로")
     ap.add_argument("--table", help="카테고리별 지표표를 저장할 csv 경로")

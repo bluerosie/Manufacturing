@@ -1,5 +1,6 @@
-dataset
-dataset/
+src/Dataset
+src/Dataset/
+artifacts/padim/
 __pycache__/
 .vscode/
 project.md
@@ -7,3 +8,5 @@ project.md
 .venv/
 .ipynb_checkpoints/
 uv.lock
+.idea/
+dataset.zip

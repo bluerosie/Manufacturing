@@ -8,5 +8,5 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
-DATASET = ROOT / "dataset"          # 데이터
+DATASET = ROOT / "Dataset"          # 데이터
 ARTIFACTS = ROOT / "artifacts"      # 학습 결과를 저장하는 곳
