@@ -42,8 +42,28 @@ def _net():
     """ResNet18 은 무거우니 한 번만 만들어 모든 카테고리가 같이 씀."""
     global _NET
     if _NET is None:
-        _NET = resnet().to(device())
+        _NET = resnet().to(device()).requires_grad_(False)   # IG 는 입력 기울기만 필요함
     return _NET
+
+
+def features_torch(x, idx_t):
+    """(n, 3, 256, 256) [0, 1] 텐서 -> (n, d, 32, 32). 미분이 됨 (IG 가 입력까지 기울기를 흘림)."""
+    import torch
+    import torch.nn.functional as F
+
+    net = _net()
+    mean = torch.as_tensor(MEAN, device=x.device).view(1, 3, 1, 1)
+    std = torch.as_tensor(STD, device=x.device).view(1, 3, 1, 1)
+    x = (x - mean) / std
+    x = net.maxpool(net.relu(net.bn1(net.conv1(x))))
+    l1 = net.layer1(x)                       # (b, 64, 64, 64)
+    l2 = net.layer2(l1)                      # (b, 128, 32, 32)
+    l3 = net.layer3(l2)                      # (b, 256, 16, 16)
+    return torch.cat([
+        F.avg_pool2d(l1, 2),
+        l2,
+        F.interpolate(l3, size=(GRID, GRID), mode="bilinear", align_corners=False),
+    ], dim=1)[:, idx_t]                      # (b, d, 32, 32)
 
 
 def extract(images, idx, batch=64):
@@ -52,27 +72,15 @@ def extract(images, idx, batch=64):
     idx 는 448 채널 중 고를 채널. 정규화도 GPU 에서 함.
     """
     import torch
-    import torch.nn.functional as F
+
+    from .features.torch_maps import to_tensor
 
     dev = device()
-    net = _net()
     idx_t = torch.as_tensor(idx, dtype=torch.long, device=dev)
-    mean = torch.as_tensor(MEAN, device=dev)
-    std = torch.as_tensor(STD, device=dev)
     out = []
     with torch.no_grad():
         for i in range(0, len(images), batch):
-            x = torch.from_numpy(np.ascontiguousarray(images[i:i + batch])).to(dev)
-            x = ((x.float() / 255.0 - mean) / std).permute(0, 3, 1, 2).contiguous()
-            x = net.maxpool(net.relu(net.bn1(net.conv1(x))))
-            l1 = net.layer1(x)                       # (b, 64, 64, 64)
-            l2 = net.layer2(l1)                      # (b, 128, 32, 32)
-            l3 = net.layer3(l2)                      # (b, 256, 16, 16)
-            f = torch.cat([
-                F.avg_pool2d(l1, 2),
-                l2,
-                F.interpolate(l3, size=(GRID, GRID), mode="bilinear", align_corners=False),
-            ], dim=1)[:, idx_t]                      # (b, d, 32, 32)
+            f = features_torch(to_tensor(images[i:i + batch], dev), idx_t)
             out.append(f.flatten(2).permute(0, 2, 1))   # (b, 1024, d)
     return torch.cat(out)
 
@@ -85,27 +93,55 @@ class PaDiM:
         eps: 공분산 대각에 더하는 정칙화 값.
         sigma: 맵 가우시안 블러 세기(px).
         seed: 채널 선택 시드.
+        stats: None 이면 ResNet 특징만 씀 (베이스라인). () 이면 patch_stats 8개를,
+            ("hsv", "lbp") 처럼 주면 색·질감 특징을 더해 위치마다 d + 8~26 차원 가우시안을 맞춤.
+            patch_stats(cell=8) 도 32x32 격자라 위치가 그대로 맞음. train 기준으로 표준화함
+            (eps 정칙화가 단위에 영향을 받아서, 값이 작은 색 특징이 묻히지 않게).
     """
 
-    def __init__(self, d=100, eps=0.01, sigma=4.0, seed=0):
+    def __init__(self, d=100, eps=0.01, sigma=4.0, seed=0, stats=None):
         self.d, self.eps, self.sigma, self.seed = d, eps, sigma, seed
+        self.stats = None if stats is None else tuple(stats)
         self.idx = np.sort(np.random.default_rng(seed).choice(CHANNELS, d, replace=False))
         self.threshold = None
         self._dev = None                                        # GPU 에 올린 mu, prec
 
+    def _features(self, images, stats=None):
+        """(n, P, d) 또는 stats 를 쓰면 (n, P, d + ds). stats 는 미리 계산한 값을 넘겨도 됨."""
+        import torch
+
+        f = extract(images, self.idx)
+        if self.stats is None:
+            return f
+        from .patchcore import stats_patches
+
+        s = stats_patches(images, self.stats) if stats is None else stats
+        s = (torch.from_numpy(s).to(f.device) - torch.from_numpy(self.s_mu).to(f.device))             / torch.from_numpy(self.s_sd).to(f.device)
+        return torch.cat([f, s], dim=2)
+
     def fit(self, images, chunk=256):
         import torch
 
+        stats = None
+        if self.stats is not None:
+            from .patchcore import stats_patches
+
+            stats = stats_patches(images, self.stats)
+            flat = stats.reshape(-1, stats.shape[-1])
+            self.s_mu = flat.mean(0).astype(np.float32)
+            self.s_sd = (flat.std(0) + 1e-6).astype(np.float32)
+
         with torch.no_grad():
-            f = extract(images, self.idx)                        # (n, P, d) on device
-            n = f.shape[0]
-            mu = f.mean(0)                                       # (P, d)
+            f = self._features(images, stats)                    # (n, P, D) on device
+            del stats
+            n, D = f.shape[0], f.shape[2]
+            mu = f.mean(0)                                       # (P, D)
             # 공분산은 float64 로 조금씩 쌓음. 한 번에 하면 GPU 메모리가 모자람
-            cov = torch.zeros(f.shape[1], self.d, self.d, dtype=torch.float64, device=f.device)
+            cov = torch.zeros(f.shape[1], D, D, dtype=torch.float64, device=f.device)
             for i in range(0, n, chunk):
                 c = (f[i:i + chunk] - mu).double()
                 cov += torch.einsum("npi,npj->pij", c, c)
-            cov = cov / (n - 1) + self.eps * torch.eye(self.d, dtype=cov.dtype, device=f.device)
+            cov = cov / (n - 1) + self.eps * torch.eye(D, dtype=cov.dtype, device=f.device)
             self.mu = mu.cpu().numpy().astype(np.float32)
             self.prec = torch.linalg.inv(cov).float().cpu().numpy()  # (P, d, d)
         self._dev = None
@@ -125,7 +161,7 @@ class PaDiM:
 
         mu, prec = self._params()
         with torch.no_grad():
-            diff = extract(images, self.idx) - mu                # (n, P, d)
+            diff = self._features(images) - mu                   # (n, P, D)
             m = torch.einsum("npi,pij,npj->np", diff, prec, diff)   # 마할라노비스^2
             grid = m.clamp_min(0).sqrt().reshape(-1, GRID, GRID).cpu().numpy()
         maps = upsample(grid, mode="bilinear")
@@ -135,15 +171,45 @@ class PaDiM:
         m = self.score_map(images)
         return m.reshape(len(m), -1).max(axis=1)
 
+    # ------------------------------------------------------------ GPU 해석용 (미분 가능)
+
+    def score_map_torch(self, x):
+        """(n, 3, 256, 256) [0, 1] 텐서 -> (n, 256, 256) 텐서. score_map 과 같은 값이고 미분이 됨.
+
+        occlusion 은 이걸로 가린 이미지를 GPU 에서 바로 채점하고, IG 는 입력까지 기울기를 흘림.
+        """
+        import torch
+
+        from .features.torch_maps import gaussian_blur, upsample
+
+        if self.stats is not None:
+            raise NotImplementedError("stats 특징은 numpy 로 계산해서 미분 경로가 없음")
+        mu, prec = self._params()
+        idx_t = torch.as_tensor(self.idx, dtype=torch.long, device=x.device)
+        f = features_torch(x, idx_t).flatten(2).permute(0, 2, 1)       # (n, P, d)
+        diff = f - mu
+        m = torch.einsum("npi,pij,npj->np", diff, prec, diff)
+        # sqrt 는 0 에서 기울기가 무한대라 아주 작은 값을 더함
+        grid = (m.clamp_min(0) + 1e-8).sqrt().reshape(-1, GRID, GRID)
+        return gaussian_blur(upsample(grid), self.sigma)
+
+    def score_torch(self, x):
+        """(n,) 이미지 점수 텐서 = 맵 최댓값 (score 와 같음)."""
+        return self.score_map_torch(x).flatten(1).amax(1)
+
     # ------------------------------------------------------------ 저장과 불러오기
 
     def config(self):
-        return {"d": self.d, "eps": self.eps, "sigma": self.sigma, "seed": self.seed}
+        cfg = {"d": self.d, "eps": self.eps, "sigma": self.sigma, "seed": self.seed}
+        if self.stats is not None:
+            cfg["stats"] = list(self.stats)
+        return cfg
 
     def save(self, folder):
         folder.mkdir(parents=True, exist_ok=True)
+        extra = {} if self.stats is None else {"s_mu": self.s_mu, "s_sd": self.s_sd}
         np.savez(folder / "padim.npz", mu=self.mu.astype(np.float16),
-                 prec=self.prec.astype(np.float16), idx=self.idx)
+                 prec=self.prec.astype(np.float16), idx=self.idx, **extra)
         (folder / "config.json").write_text(json.dumps(self.config()))
 
     @classmethod
@@ -154,6 +220,8 @@ class PaDiM:
         m.mu = z["mu"].astype(np.float32)
         m.prec = z["prec"].astype(np.float32)
         m.idx = z["idx"]
+        if m.stats is not None:
+            m.s_mu, m.s_sd = z["s_mu"], z["s_sd"]
         thr = folder / "threshold.json"
         if thr.exists():
             m.threshold = float(json.loads(thr.read_text())["threshold"])

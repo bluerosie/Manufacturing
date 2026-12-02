@@ -16,7 +16,7 @@ from ..paths import ARTIFACTS
 MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
-WEIGHTS = ARTIFACTS / "resnet18.pt"
+WEIGHTS = ARTIFACTS / "stfpm-resnet18.pt"
 
 
 def resnet(path=WEIGHTS):

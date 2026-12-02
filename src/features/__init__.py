@@ -8,7 +8,7 @@
 """
 
 from .backbone import cnn_features, resnet
-from .patches import blur, gradient, patch_stats, pool, upsample
+from .patches import blur, gradient, hsv, lbp, patch_stats, pool, stats_dim, upsample
 
-__all__ = ["patch_stats", "upsample", "blur", "pool", "gradient",
+__all__ = ["patch_stats", "stats_dim", "hsv", "lbp", "upsample", "blur", "pool", "gradient",
            "resnet", "cnn_features"]

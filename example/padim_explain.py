@@ -72,7 +72,7 @@ def explain_category(ds, name):
     for r, (kind, i) in enumerate(cases):
         image = cat.images(res.iloc[[i]])[0]
         mask, heat = masks[i], maps[i]
-        occ = occlusion(model.score, image)
+        occ = occlusion(model, image)          # score_torch 가 있어 GPU 에서 가리고 채점함
         nn = nearest_normal(feat, image, train)[0]
 
         a_map = agreement(heat, mask) if mask.any() else {}

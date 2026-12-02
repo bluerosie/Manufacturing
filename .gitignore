@@ -10,3 +10,11 @@ project.md
 uv.lock
 .idea/
 dataset.zip
+artifacts/stfpm/
+artifacts/patchcore/
+artifacts/feature_compare_smoke/
+artifacts/synthetic/
+artifacts/sd_synth/
+
+# 모델·로그·결과 (용량이 커서 git 에서 제외)
+artifacts/

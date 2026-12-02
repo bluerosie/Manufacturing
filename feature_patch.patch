@@ -1,0 +1,1308 @@
+diff --git a/docs/feature_patch.md b/docs/feature_patch.md
+new file mode 100644
+index 0000000..90b39ce
+--- /dev/null
++++ b/docs/feature_patch.md
+@@ -0,0 +1,122 @@
++# 특징 패치 바꾸기
++
++패치(32×32 격자의 칸 하나, 8×8 px)를 어떤 특징 벡터로 나타낼지 바꿔 가며 같은 조건에서 비교함.
++`2_modeling.ipynb` 8장의 "`SampleModel._features` 를 `cnn_features` 로 바꾸면 PatchCore 에 가까워짐"을
++실제로 해 보고, 손으로 만든 특징(`patch_stats`)에 색·질감을 더해 PaDiM·PatchCore 에도 붙여 봄.
++
++**결론 (약한 카테고리 5개 평균)**
++
++- ResNet 특징에 색·질감 26개를 붙이면 **PaDiM 0.636 → 0.676 (+0.040)**, PatchCore 0.734 → 0.742 (+0.008).
++- **PatchCore 가 PaDiM 보다 0.1 가까이 높음** (0.734 vs 0.636). 위치가 제각각인 agri·groc 에서 차이가 큼.
++- 색·질감 특징만 단독으로 쓰면 약함 (0.50~0.55). 보조 특징으로 쓸 것.
++
++---
++
++## 실행
++
++```bash
++uv run python example/feature_compare.py --data src/Dataset                       # 약한 5개 x 6가지
++uv run python example/feature_compare.py --data src/Dataset --categories agri_01 --runs padim padim+stats26
++```
++
++결과는 `artifacts/feature_compare/results.csv` (카테고리 × run), `summary.md` (평균표).
++RTX 3070 Ti 기준 카테고리당 약 5분 (PatchCore 2개가 대부분).
++
++## 바꾼 것
++
++| 파일 | 내용 |
++|---|---|
++| `src/features/patches.py` | `patch_stats(..., extra=("hsv", "lbp"))` 로 HSV 색 8개, LBP 질감 10개 추가 (기본 8개는 그대로) |
++| `src/features/patches_torch.py` | 같은 계산의 GPU 판. numpy 판과 차이 2e-6 이하, 64장 2.7초 → 0.1초 |
++| `src/patchcore.py` | PatchCore. 특징을 `cnn` / `stats` 로 골라 씀. 팀원 코드 대신 `sample_model.py` 를 키워 만듦 |
++| `src/padim.py` | `PaDiM(stats=("hsv", "lbp"))` 옵션. 기본값(None)이면 베이스라인과 똑같음 |
++| `example/feature_compare.py` | 비교 실험 |
++
++### 패치 특징
++
++| 이름 | 차원 | 내용 |
++|---|---|---|
++| stats8 | 8 | RGB 평균·표준편차, 그래디언트 평균·표준편차 (원래 `patch_stats`) |
++| + HSV | 8 | [s·cos h, s·sin h, s, v] 의 평균·표준편차. 색상은 원형 값이라 채도를 반지름으로 한 좌표로 바꿈 |
++| + LBP | 10 | 칸 안의 회전 불변 uniform LBP 코드 비율. 밝기 비교는 정수(R+G+B)로 함 |
++| cnn (PatchCore) | 384 | ResNet18 layer2 + layer3, 3×3 이웃 평균 |
++| cnn (PaDiM) | 100 | ResNet18 layer1~3 448ch 중 무작위 100 |
++
++붙이는 방법
++
++- **PaDiM:** 색·질감을 train 기준으로 표준화해서 위치별 가우시안에 같이 넣음 (100 + 26 = 126차원).
++  표준화를 안 하면 공분산에 더하는 0.01·I 가 값이 작은 색 특징을 묻어 버림.
++- **PatchCore:** 표준화한 뒤 색·질감 블록 전체의 분산이 ResNet 블록의 0.25배가 되도록 크기를 맞춤.
++  384 대 26 이라 그냥 붙이면 색·질감이 묻히고, 표준화만 하면 단위가 다른 두 블록이 거리에서 마구 섞임.
++
++### PatchCore 설정
++
++| 항목 | 값 |
++|---|---|
++| 메모리뱅크 | train 칸 전부 (카테고리당 약 110만 개) 에서 k-center greedy coreset 으로 1만 개 (1%) |
++| coreset 거리 | 128차원 무작위 사영 |
++| 맵 / 점수 | 최근접 정상 칸 거리 → 256 bilinear → 블러 σ=4 / 맵 최댓값 |
++| 임계값 | val F1 최대 (PaDiM 과 같음) |
++| 저장 | 카테고리당 약 8MB (메모리뱅크 float16) |
++
++coreset 후보를 무작위로 줄이면 빠르지만 점수가 떨어짐 (mech_04 AUROC).
++그래서 기본은 전부 씀.
++
++| 후보 | AUROC | 학습+추론 |
++|---|---|---|
++| 20만 | 0.769 / 0.794 (seed 0 / 1) | 약 50초 |
++| 50만 | 0.819 / 0.815 | 약 150초 |
++| 전부 (110만) | 0.825 | 약 180초 |
++
++## 결과 (val, 약한 카테고리 5개)
++
++모든 run 이 같은 임계값 방식(val F1 최대)이라 서로 비교할 수 있음. F1 은 val 에서 고른 임계값이라 낙관적임.
++스크립트의 `padim` 은 베이스라인과 소수점까지 같은 점수가 나옴 (mech_04 0.711 / 0.614 / 0.753).
++
++### run 별 평균
++
++| run | AUROC | F1 | AUPRO | 평균 |
++|---|---|---|---|---|
++| stats8 (sample_model 특징) | 0.666 | 0.583 | 0.413 | 0.554 |
++| stats26 (+HSV, LBP) | 0.624 | 0.547 | 0.331 | 0.501 |
++| PatchCore | 0.801 | 0.684 | 0.717 | 0.734 |
++| **PatchCore + 색·질감** | **0.804** | **0.689** | **0.734** | **0.742** |
++| PaDiM (베이스라인) | 0.672 | 0.592 | 0.643 | 0.636 |
++| PaDiM + 색·질감 | 0.729 | 0.626 | 0.674 | 0.676 |
++
++### 카테고리별 평균 ((AUROC + F1 + AUPRO) / 3)
++
++| category | stats8 | stats26 | PatchCore | PatchCore + 색·질감 | PaDiM | PaDiM + 색·질감 |
++|---|---|---|---|---|---|---|
++| agri_02 | 0.547 | 0.515 | 0.681 | **0.703** | 0.583 | 0.637 |
++| groc_01 | 0.465 | 0.540 | 0.662 | **0.720** | 0.605 | 0.691 |
++| med_04 | **0.688** | 0.487 | 0.671 | 0.653 | 0.646 | 0.659 |
++| elec_04 | 0.507 | 0.522 | **0.864** | 0.836 | 0.652 | 0.696 |
++| mech_04 | 0.562 | 0.440 | 0.792 | **0.798** | 0.693 | 0.697 |
++
++## 해석
++
++- **색·질감은 ResNet 이 놓치는 것을 채움.** groc_01 (+0.086 PaDiM, +0.058 PatchCore), agri_02 (+0.054, +0.022) 에서
++  가장 많이 오름. PaDiM 베이스라인 분석에서 "물체 전체가 조금 어두워진" 결함(black bean 등)을 못 잡는다고 했는데,
++  HSV 의 명도·채도 평균이 바로 그 변화를 잼.
++- **단독으로는 약함.** 8개, 26개 모두 PaDiM 보다 낮음. 특히 26개(stats26)가 8개보다 낮은 카테고리가 많음.
++  표준화하면 26개가 모두 같은 무게라 잡음이 많은 LBP 비율이 거리를 흔드는 것으로 보임.
++- **med_04 는 예외.** stats8 만으로 AUROC 0.871 로 모든 run 중 가장 높음 (AUPRO 는 낮음).
++  결함이 단순한 색 차이로 드러나는 카테고리라, 카테고리별로 특징을 고르면 더 오를 여지가 있음.
++- **elec_04 는 PatchCore 가 압도적** (0.864, PaDiM 0.652). 색·질감을 붙이면 오히려 조금 내려감.
++- **PatchCore > PaDiM.** 위치마다 따로 보는 PaDiM 과 달리 모든 위치의 정상 칸과 비교해서,
++  위치·방향이 제각각인 카테고리에서 강함.
++
++## 주의
++
++- 약한 5개만 본 결과임. 38개 전체에서도 오르는지는 아직 확인 전.
++- PatchCore 학습 시간 평균(fit_sec)이 2134초로 찍힌 건 agri_02 한 번이 3시간 걸려서임
++  (그때 PC 절전이나 다른 GPU 작업과 겹친 것으로 보임). 보통은 80~90초.
++- GPU 메모리 8GB 에서 PatchCore 가 약 6GB 를 씀. 다른 GPU 작업(STFPM, DRAEM, SD 생성)과 동시에 돌리면
++  메모리가 넘쳐 수십 배 느려짐. 한 번에 하나씩 돌릴 것.
++
++## 다음
++
++- 38개 전체로 `padim+stats26`, `patchcore`, `patchcore+stats26` 을 돌려 베이스라인 0.791 과 비교
++- 카테고리별로 특징을 고르는 방식 (val 로 고르면 낙관적이라 주의)
++- stats26 에서 LBP 와 HSV 를 따로 빼 보기 (어느 쪽이 효과인지)
+diff --git a/docs/padim_baseline.md b/docs/padim_baseline.md
+new file mode 100644
+index 0000000..844827f
+--- /dev/null
++++ b/docs/padim_baseline.md
+@@ -0,0 +1,152 @@
++# PaDiM 베이스라인
++
++정상 이미지만으로 위치마다 "정상 패치의 분포"를 가우시안으로 맞추고, 테스트 패치가 그 분포에서 얼마나
++벗어났는지(마할라노비스 거리)를 이상 맵으로 씀. 역전파 학습이 없음.
++참고: Defard et al., *PaDiM: a Patch Distribution Modeling Framework for Anomaly Detection and Localization*, 2020.
++
++**val 최종 점수 0.791** (AUROC 0.824 · F1 0.716 · AUPRO 0.833, 38개 카테고리 평균)
++
++---
++
++## 실행
++
++```bash
++uv sync                                                   # CUDA 12.6 torch 가 설치됨 (약 2.5GB)
++uv run python main.py train --data src/Dataset            # 38개 카테고리 학습 -> artifacts/padim/<category>/
++uv run python -m src.padim --data src/Dataset             # val 로 임계값 보정 -> threshold.json
++uv run python main.py check --data src/Dataset            # 출력 규격 검사
++uv run python main.py eval --data src/Dataset --table artifacts/padim_val_table.csv
++uv run python example/padim_explain.py --data src/Dataset # 해석 그림 (아래 참고)
++```
++
++- 데이터가 README 가 가정한 `Dataset/` 이 아니라 `src/Dataset/` 에 있어서 `--data` 를 붙임.
++- RTX 3070 Ti 기준 학습 약 3분, 보정 약 1분, eval 약 3분. GPU 가 없으면 CPU 로 돌아감 (학습 약 15분).
++- 보정 때 `RuntimeWarning: 'src.padim' found in sys.modules` 가 한 줄 뜨는데 결과와 무관함.
++
++## 파일
++
++| 파일 | 내용 |
++|---|---|
++| `src/padim.py` | PaDiM 모델, 저장·불러오기, 임계값 보정 |
++| `src/model.py` | 제출 진입점. `train()` / `load_model()` 이 PaDiM 을 씀 |
++| `example/padim_explain.py` | `src/explain.py` 도구로 해석 그림 만들기 |
++| `artifacts/padim/<category>/` | `padim.npz` (mu, 정밀도 행렬, 채널 번호), `config.json`, `threshold.json` |
++| `pyproject.toml` | torch / torchvision 을 CUDA 12.6 인덱스에서 받도록 설정 (macOS 는 PyPI) |
++
++`artifacts/padim/` 은 카테고리당 약 20MB, 전체 약 750MB 라 git 에 넣지 말고 따로 공유할 것.
++
++## 설정
++
++| 항목 | 값 | 비고 |
++|---|---|---|
++| 백본 | ImageNet ResNet18 | `artifacts/resnet18.pt` |
++| 특징 | layer1 + layer2 + layer3 = 448ch | layer1 은 평균풀링, layer3 은 bilinear 로 32×32 에 맞춤 |
++| 채널 | 448 중 무작위 100 (seed 0) | 원 논문 R18 설정 |
++| 격자 | 32×32 | 원 논문은 64×64. 저장 용량 때문에 줄임 (64 면 카테고리당 약 80MB) |
++| 공분산 정칙화 | Σ + 0.01·I | float64 로 계산, 정밀도 행렬은 float16 으로 저장 |
++| 맵 | √마할라노비스² → 256×256 bilinear → 가우시안 블러 σ=4 | |
++| 이미지 점수 | 맵 최댓값 | |
++| 임계값 | val 에서 F1 최대가 되는 값 | 카테고리별. 아래 주의 참고 |
++
++카테고리마다 따로 학습함. val 은 임계값 보정에만 쓰고 가우시안에는 넣지 않음.
++
++## 결과 (val)
++
++| | AUROC | F1 | AUPRO | 평균 |
++|---|---|---|---|---|
++| **전체** | **0.824** | **0.716** | **0.833** | **0.791** |
++| mechanics (11) | 0.839 | 0.724 | 0.893 | 0.819 |
++| medicine (9) | 0.868 | 0.754 | 0.834 | 0.819 |
++| electronics (11) | 0.844 | 0.738 | 0.864 | 0.816 |
++| agriculture (4) | 0.754 | 0.650 | 0.699 | 0.701 |
++| groceries (3) | 0.661 | 0.581 | 0.677 | 0.640 |
++
++비교: 평균영상 거리 기준선의 AUROC 는 0.39~0.51 (agri_01, mech_04).
++
++임계값 효과 (agri_01 + mech_04): 기본값(val 정상 점수 상위 1%)이면 F1 0.129, F1 최대 임계값이면 0.610.
++기본값은 정상을 거의 다 통과시키는 대신 불량도 대부분 놓침.
++
++**주의:** F1 은 같은 val 에서 고른 임계값으로 잰 것이라 낙관적임. 비공개 test 에서는 더 낮을 수 있음.
++팀 모델끼리 비교할 때는 같은 임계값 방식을 써야 공정함.
++
++## 해석
++
++`example/padim_explain.py` 가 카테고리마다 val 에서 사례 4개를 골라 한 줄씩 그림.
++기본은 약한 3개(agri_02, groc_01, med_04)와 강한 2개(elec_02, mech_09).
++
++| 사례 | 고르는 기준 |
++|---|---|
++| 잘 짚음 | 불량 판정 + 맵과 정답의 IoU 최고 |
++| 엉뚱한 곳 | 불량 판정했지만 IoU 최저. 맞혔지만 근거가 틀렸을 수 있음 |
++| 놓침 | 불량인데 정상 판정. 결함 면적이 큰 것 |
++| 오탐 | 정상인데 점수가 가장 높음 |
++
++한 줄은 원본 / 정답 / PaDiM 맵 / occlusion 맵 / 가장 비슷한 정상 train 이미지임.
++결과는 `artifacts/padim_explain/<category>.png`, 사례별 IoU 는 `agreement.csv`.
++
++### 그림에서 보이는 것 (mech_09, groc_01)
++
++- **작고 뚜렷한 결함은 잘 짚음.** mech_09 얼룩 IoU 0.80, groc_01 곰팡이 IoU 0.63.
++- **배경·가장자리에 반응한 판정이 있음.** mech_09 "엉뚱한 곳"과 "오탐", groc_01 "엉뚱한 곳"과 "오탐"
++  모두 맵 최댓값이 물체가 아니라 이미지 모서리, 조명 반사, 배경 먼지에 있음. 불량을 맞힌 경우도 이유는 틀림.
++  점수가 맵 최댓값이라 배경 한 점이 판정을 좌우함.
++- **물체 전체가 변한 결함은 못 잡음.** groc_01 black bean·take-all 은 정답이 물체의 56~57% 인데,
++  위치별로 따로 보는 PaDiM 은 "전체가 조금 어두움"을 큰 이상으로 보지 못함.
++- **위치가 정렬되지 않은 카테고리에서 불리함.** 커피콩처럼 방향과 위치가 제각각이면 같은 격자 위치의
++  정상 분포가 넓어져 결함이 덜 두드러짐. groceries, agriculture 점수가 낮은 이유로 보임.
++
++### occlusion 에 대해
++
++occlusion 맵과 정답의 IoU 는 대부분 0~0.17 로 낮음. 모델 버그가 아니라 이미지 점수가 맵 **최댓값**이라,
++가장 높은 한 지점을 가릴 때만 점수가 떨어지기 때문임. 그래서 occlusion 은 "판정을 만든 한 지점"을 보여 주고,
++그 지점이 결함 밖(배경)이면 위의 "근거가 틀린 판정"을 확인해 줌. 채우기는 blur (흐린 사본).
++
++## 개선 후보
++
++- 이미지 점수를 최댓값 대신 맵 상위 k% 평균으로 → 배경 한 점의 영향 줄이기
++- 물체 마스크(배경 임계값)로 배경 점수 낮추기 → 오탐 줄이기
++- 백본 WideResNet50, 채널 d 200~300, 격자 64×64 → 일반적으로 PaDiM 성능이 오름 (용량은 늘어남)
++- 정렬되지 않은 카테고리는 PatchCore 같은 위치 무관 방식이 유리할 수 있음
++
++## 카테고리별 결과 (val)
++
++| category | AUROC | F1 | AUPRO | 평균 | 임계값 |
++|---|---|---|---|---|---|
++| agri_01 | 0.739 | 0.607 | 0.654 | 0.666 | 14.52 |
++| agri_02 | 0.569 | 0.533 | 0.649 | 0.583 | 11.65 |
++| agri_03 | 0.909 | 0.787 | 0.735 | 0.810 | 14.30 |
++| agri_04 | 0.801 | 0.673 | 0.759 | 0.744 | 13.79 |
++| elec_01 | 0.746 | 0.644 | 0.932 | 0.774 | 11.63 |
++| elec_02 | 0.965 | 0.882 | 0.907 | 0.918 | 12.78 |
++| elec_03 | 0.879 | 0.783 | 0.812 | 0.824 | 12.78 |
++| elec_04 | 0.673 | 0.592 | 0.691 | 0.652 | 13.16 |
++| elec_05 | 0.835 | 0.688 | 0.861 | 0.794 | 14.01 |
++| elec_06 | 0.870 | 0.763 | 0.898 | 0.844 | 15.55 |
++| elec_07 | 0.830 | 0.701 | 0.838 | 0.790 | 11.69 |
++| elec_08 | 0.912 | 0.792 | 0.915 | 0.873 | 11.47 |
++| elec_09 | 0.848 | 0.745 | 0.879 | 0.824 | 12.14 |
++| elec_10 | 0.926 | 0.840 | 0.952 | 0.906 | 11.66 |
++| elec_11 | 0.801 | 0.691 | 0.822 | 0.771 | 10.65 |
++| groc_01 | 0.690 | 0.581 | 0.544 | 0.605 | 14.06 |
++| groc_02 | 0.667 | 0.573 | 0.671 | 0.637 | 12.67 |
++| groc_03 | 0.627 | 0.589 | 0.815 | 0.677 | 12.28 |
++| mech_01 | 0.895 | 0.769 | 0.866 | 0.843 | 14.87 |
++| mech_02 | 0.817 | 0.685 | 0.882 | 0.795 | 12.68 |
++| mech_03 | 0.899 | 0.795 | 0.961 | 0.885 | 14.41 |
++| mech_04 | 0.711 | 0.614 | 0.753 | 0.693 | 11.55 |
++| mech_05 | 0.890 | 0.786 | 0.899 | 0.858 | 16.03 |
++| mech_06 | 0.855 | 0.737 | 0.920 | 0.837 | 16.11 |
++| mech_07 | 0.794 | 0.680 | 0.866 | 0.780 | 11.79 |
++| mech_08 | 0.865 | 0.725 | 0.955 | 0.848 | 15.37 |
++| mech_09 | 0.912 | 0.835 | 0.917 | 0.888 | 14.85 |
++| mech_10 | 0.752 | 0.618 | 0.884 | 0.751 | 11.42 |
++| mech_11 | 0.841 | 0.724 | 0.922 | 0.829 | 14.06 |
++| med_01 | 0.863 | 0.706 | 0.918 | 0.829 | 12.81 |
++| med_02 | 0.950 | 0.837 | 0.955 | 0.914 | 13.04 |
++| med_03 | 0.955 | 0.885 | 0.929 | 0.923 | 15.94 |
++| med_04 | 0.716 | 0.642 | 0.579 | 0.646 | 11.40 |
++| med_05 | 0.891 | 0.745 | 0.911 | 0.849 | 11.96 |
++| med_06 | 0.901 | 0.806 | 0.909 | 0.872 | 16.20 |
++| med_07 | 0.844 | 0.727 | 0.765 | 0.779 | 12.54 |
++| med_08 | 0.894 | 0.777 | 0.712 | 0.795 | 13.57 |
++| med_09 | 0.797 | 0.661 | 0.831 | 0.763 | 10.83 |
+diff --git a/example/feature_compare.py b/example/feature_compare.py
+new file mode 100644
+index 0000000..71baf7a
+--- /dev/null
++++ b/example/feature_compare.py
+@@ -0,0 +1,137 @@
++"""특징 패치 바꾸기 실험. 같은 카테고리에서 패치 특징만 바꿔 가며 모델을 비교함.
++
++    uv run python example/feature_compare.py --data src/Dataset
++    uv run python example/feature_compare.py --data src/Dataset --categories agri_02 --runs padim patchcore
++
++모델마다 train 으로 학습하고, val 로 F1 최대 임계값을 정해 AUROC / F1 / AUPRO 를 잼.
++임계값 방식이 모두 같아서 서로 비교할 수 있음 (val 에서 고른 임계값이라 F1 은 낙관적임).
++
++    run 이름             모델        패치 특징
++    stats8              최근접      patch_stats 8개 (sample_model.py 와 같은 특징)
++    stats26             최근접      patch_stats + HSV 색 + LBP 질감 26개
++    patchcore           최근접      ResNet18 layer2+3 384ch, 3x3 이웃 평균
++    patchcore+stats26   최근접      ResNet 384 + 색·질감 26
++    padim               가우시안     ResNet18 layer1~3 중 100ch (베이스라인)
++    padim+stats26       가우시안     ResNet 100 + 색·질감 26
++
++결과: artifacts/feature_compare/results.csv (카테고리 x run), summary.md (run 별 평균)
++학습한 모델은 저장하지 않음. 제출용은 따로 main.py train 으로 만듦.
++"""
++
++import argparse
++import sys
++import time
++from pathlib import Path
++
++import numpy as np
++import pandas as pd
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++
++import src.patchcore as pc
++from src import Dataset
++from src.evaluate import decide, infer, report
++from src.padim import PaDiM, best_f1_threshold
++from src.paths import ARTIFACTS
++
++OUT = ARTIFACTS / "feature_compare"
++WEAK = ["agri_02", "groc_01", "med_04", "elec_04", "mech_04"]   # PaDiM 점수가 낮은 5개
++
++RUNS = {
++    "stats8": lambda: pc.PatchCore(cnn=False, stats=()),
++    "stats26": lambda: pc.PatchCore(cnn=False, stats=("hsv", "lbp")),
++    "patchcore": lambda: pc.PatchCore(),
++    "patchcore+stats26": lambda: pc.PatchCore(stats=("hsv", "lbp")),
++    "padim": lambda: PaDiM(),
++    "padim+stats26": lambda: PaDiM(stats=("hsv", "lbp")),
++}
++
++# patch_stats 는 CPU 라 1000장에 40초쯤 걸림. 같은 이미지 배열이면 run 끼리 한 번만 계산함.
++# 26개를 한 번 만들고 앞의 8개를 잘라 쓰면 stats8 과 같음 (patch_stats 가 기본 8개를 앞에 둠).
++_original = pc.stats_patches
++_cache = {}
++
++
++def cached_stats(images, extra=()):
++    key = id(images)
++    if key not in _cache:
++        if len(_cache) >= 2:            # 지금 카테고리의 train 과 val 만 들고 있음
++            _cache.pop(next(iter(_cache)))
++        _cache[key] = (images, _original(images, ("hsv", "lbp")))
++    full = _cache[key][1]
++    if tuple(extra) == ("hsv", "lbp"):
++        return full
++    if tuple(extra) == ():
++        return np.ascontiguousarray(full[..., :8])
++    return _original(images, extra)
++
++
++pc.stats_patches = cached_stats
++
++
++def run_one(name, cat, train, val, masks):
++    t0 = time.time()
++    model = RUNS[name]().fit(train)
++    t_fit = time.time() - t0
++    maps, scores = infer(model, val)
++    thr, _ = best_f1_threshold(scores, cat.val.is_anomaly.to_numpy())
++    res = cat.val.copy()
++    res["score"], res["pred"] = scores, decide(scores, thr)
++    r = report(res, masks, maps)
++    return {"category": cat.name, "run": name, "AUROC": r["image_auroc"], "F1": r["f1"],
++            "AUPRO": r["pixel_aupro"], "fit_sec": round(t_fit, 1),
++            "total_sec": round(time.time() - t0, 1)}
++
++
++def markdown(table):
++    """DataFrame -> 마크다운 표 (tabulate 없이)."""
++    cols = [table.index.name or ""] + [str(c) for c in table.columns]
++    lines = ["| " + " | ".join(cols) + " |", "|" + "---|" * len(cols)]
++    for idx, row in table.iterrows():
++        cells = [f"{v:.3f}" if isinstance(v, float) else str(v) for v in row]
++        lines.append("| " + " | ".join([str(idx)] + cells) + " |")
++    return "\n".join(lines)
++
++
++def summarize(df):
++    df = df.assign(평균=df[["AUROC", "F1", "AUPRO"]].mean(axis=1))
++    summary = df.groupby("run")[["AUROC", "F1", "AUPRO", "평균", "fit_sec"]].mean()
++    summary = summary.reindex([r for r in RUNS if r in summary.index])
++    per_cat = df.pivot(index="category", columns="run", values="평균")
++    per_cat = per_cat[[r for r in RUNS if r in per_cat.columns]]
++    return summary, per_cat
++
++
++def main():
++    ap = argparse.ArgumentParser(description="패치 특징 비교")
++    ap.add_argument("--data")
++    ap.add_argument("--categories", nargs="+", default=WEAK)
++    ap.add_argument("--runs", nargs="+", default=list(RUNS), choices=list(RUNS))
++    ap.add_argument("--out", default=str(OUT))
++    args = ap.parse_args()
++
++    out = Path(args.out)
++    out.mkdir(parents=True, exist_ok=True)
++    ds = Dataset(args.data, args.categories)
++    rows = []
++    for cname in args.categories:
++        cat = ds.category(cname)
++        train, val = cat.images("train"), cat.images(cat.val)
++        masks = cat.masks(cat.val)
++        for name in args.runs:
++            r = run_one(name, cat, train, val, masks)
++            rows.append(r)
++            print(f"  {cname:9} {name:18} AUROC {r['AUROC']:.3f}  F1 {r['F1']:.3f}  "
++                  f"AUPRO {r['AUPRO']:.3f}  ({r['total_sec']:.0f}초)", flush=True)
++            pd.DataFrame(rows).to_csv(out / "results.csv", index=False)
++        del train, val, masks
++
++    summary, per_cat = summarize(pd.DataFrame(rows))
++    text = ("## run 별 평균\n\n" + markdown(summary) +
++            "\n\n## 카테고리별 평균 점수 ((AUROC + F1 + AUPRO) / 3)\n\n" + markdown(per_cat) + "\n")
++    (out / "summary.md").write_text(text, encoding="utf-8")
++    print("\n" + text)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/example/padim_explain.py b/example/padim_explain.py
+new file mode 100644
+index 0000000..a609822
+--- /dev/null
++++ b/example/padim_explain.py
+@@ -0,0 +1,140 @@
++"""PaDiM 해석 그림 만들기. src/explain.py 의 도구를 학습된 PaDiM 에 붙임.
++
++    uv run python example/padim_explain.py --data src/Dataset
++    uv run python example/padim_explain.py --data src/Dataset --categories agri_02 med_04
++
++카테고리마다 val 에서 사례 4개를 골라 한 줄씩 그림.
++
++    잘 짚음      불량 판정 + 맵과 정답의 IoU 가 가장 높음
++    엉뚱한 곳    불량 판정했지만 IoU 가 가장 낮음 (맞힌 이유가 틀렸을 수 있음)
++    놓침        정답은 불량인데 정상 판정. 결함 면적이 큰 것부터
++    오탐        정답은 정상인데 점수가 가장 높음
++
++한 줄은 원본 / 정답 / PaDiM 맵 / occlusion 맵 / 가장 비슷한 정상 이미지.
++occlusion 은 모델 내부를 보지 않는 사후 해석이라, PaDiM 맵과 같은 곳을 짚는지 비교하면
++맵이 실제로 판정을 만든 근거인지 검증할 수 있음. 채우기는 blur (src/explain.py 기본).
++
++결과: artifacts/padim_explain/<category>.png, agreement.csv (사례별 IoU 비교)
++"""
++
++import argparse
++import sys
++from pathlib import Path
++
++import numpy as np
++import pandas as pd
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++
++from src import Dataset, load_model, predict
++from src.evaluate import localization
++from src.explain import agreement, nearest_normal, occlusion
++from src.padim import extract
++from src.paths import ARTIFACTS
++
++OUT = ARTIFACTS / "padim_explain"
++DEFAULT = ["agri_02", "groc_01", "med_04", "elec_02", "mech_09"]   # 약한 3 + 강한 2
++
++
++def pick_cases(res, loc):
++    """사례 4개의 (이름, res 순번)."""
++    cases = []
++    hit = loc[loc.pred == 1]
++    if len(hit):
++        cases.append(("잘 짚음", int(hit.loc[hit.iou.idxmax(), "i"])))
++        cases.append(("엉뚱한 곳", int(hit.loc[hit.iou.idxmin(), "i"])))
++    miss = res[(res.is_anomaly == 1) & (res.pred == 0)]
++    if len(miss):
++        cases.append(("놓침", int(np.flatnonzero(res.index == miss.mask_area_pct.idxmax())[0])))
++    normal = res[res.is_anomaly == 0]
++    if len(normal):
++        top = normal.score.idxmax()
++        kind = "오탐" if normal.pred[top] == 1 else "정상 중 최고점"
++        cases.append((kind, int(np.flatnonzero(res.index == top)[0])))
++    return cases
++
++
++def explain_category(ds, name):
++    import matplotlib.pyplot as plt
++
++    model = load_model(name)
++    cat = ds.category(name)
++    res, maps, thr = predict(model, cat, "val")
++    masks = cat.masks(res)
++    loc = localization(res, maps, masks)
++    cases = pick_cases(res, loc)
++
++    train = cat.images("train")
++    feat = lambda x: extract(x, model.idx).mean(1).cpu().numpy()   # 전역 평균 특징
++
++    fig, axes = plt.subplots(len(cases), 5, figsize=(17, 3.5 * len(cases)), squeeze=False)
++    rows = []
++    for r, (kind, i) in enumerate(cases):
++        image = cat.images(res.iloc[[i]])[0]
++        mask, heat = masks[i], maps[i]
++        occ = occlusion(model.score, image)
++        nn = nearest_normal(feat, image, train)[0]
++
++        a_map = agreement(heat, mask) if mask.any() else {}
++        a_occ = agreement(occ, mask) if mask.any() else {}
++        rows.append({"category": name, "case": kind, "path": res.path.iloc[i],
++                     "label": res.label.iloc[i], "score": float(res.score.iloc[i]),
++                     "threshold": thr, "pred": int(res.pred.iloc[i]),
++                     "mask_area_pct": float(res.mask_area_pct.iloc[i]),
++                     "iou_padim": a_map.get("iou", np.nan), "iou_occlusion": a_occ.get("iou", np.nan)})
++
++        ax = axes[r]
++        ax[0].imshow(image)
++        ax[0].set_title(f"[{kind}] {res.label.iloc[i]}\n점수 {res.score.iloc[i]:.1f} / 임계값 {thr:.1f}",
++                        fontsize=10)
++        ax[1].imshow(mask, cmap="gray", vmin=0, vmax=1)
++        ax[1].set_title(f"정답 ({mask.mean() * 100:.1f}%)", fontsize=10)
++        ax[2].imshow(image)
++        ax[2].imshow(heat, cmap="inferno", alpha=0.55)
++        ax[2].set_title("PaDiM 맵" + (f" (IoU {a_map['iou']:.2f})" if a_map else ""), fontsize=10)
++        ax[3].imshow(image)
++        ax[3].imshow(np.maximum(occ, 0), cmap="inferno", alpha=0.55)
++        ax[3].set_title("occlusion" + (f" (IoU {a_occ['iou']:.2f})" if a_occ else ""), fontsize=10)
++        ax[4].imshow(train[nn])
++        ax[4].set_title("가장 비슷한 정상 (train)", fontsize=10)
++        for a in ax:
++            a.axis("off")
++
++    fig.suptitle(f"{name} · PaDiM", fontsize=13)
++    fig.tight_layout()
++    OUT.mkdir(parents=True, exist_ok=True)
++    fig.savefig(OUT / f"{name}.png", dpi=90)
++    plt.close(fig)
++    return rows
++
++
++def main():
++    import matplotlib
++
++    matplotlib.use("Agg")
++    from matplotlib import font_manager
++
++    have = {f.name for f in font_manager.fontManager.ttflist}
++    korean = [f for f in ("Malgun Gothic", "AppleGothic", "NanumGothic") if f in have]
++    if korean:                                   # 한글 제목이 깨지지 않게
++        matplotlib.rcParams["font.family"] = korean[0]
++    matplotlib.rcParams["axes.unicode_minus"] = False
++
++    ap = argparse.ArgumentParser(description="PaDiM 해석 그림")
++    ap.add_argument("--data")
++    ap.add_argument("--categories", nargs="+", default=DEFAULT)
++    args = ap.parse_args()
++
++    ds = Dataset(args.data, args.categories)
++    rows = []
++    for name in args.categories:
++        rows += explain_category(ds, name)
++        print(f"  {name:12} -> {OUT / (name + '.png')}", flush=True)
++    table = pd.DataFrame(rows)
++    table.to_csv(OUT / "agreement.csv", index=False)
++    print(table[["category", "case", "pred", "mask_area_pct", "iou_padim", "iou_occlusion"]]
++          .round(3).to_string(index=False))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/src/features/__init__.py b/src/features/__init__.py
+index 3c5e9aa..53594fa 100644
+--- a/src/features/__init__.py
++++ b/src/features/__init__.py
+@@ -8,7 +8,7 @@
+ """
+ 
+ from .backbone import cnn_features, resnet
+-from .patches import blur, gradient, patch_stats, pool, upsample
++from .patches import blur, gradient, hsv, lbp, patch_stats, pool, stats_dim, upsample
+ 
+-__all__ = ["patch_stats", "upsample", "blur", "pool", "gradient",
++__all__ = ["patch_stats", "stats_dim", "hsv", "lbp", "upsample", "blur", "pool", "gradient",
+            "resnet", "cnn_features"]
+diff --git a/src/features/patches.py b/src/features/patches.py
+index 12b0914..956d971 100644
+--- a/src/features/patches.py
++++ b/src/features/patches.py
+@@ -2,6 +2,7 @@
+ 
+     pool(x, k)              (n, H, W, c) -> (n, H/k, W/k, c) 평균 풀링
+     patch_stats(images)     (n, 256, 256, 3) -> (n, 32, 32, 8) 칸마다 색·질감
++                            extra=("hsv", "lbp") 로 HSV 색, LBP 질감을 더 붙임 (d = 26)
+     upsample(grid)          (n, h, w) -> (n, 256, 256) 원본 해상도로
+     blur(maps, sigma)       맵을 부드럽게
+ 
+@@ -27,24 +28,96 @@ def gradient(gray):
+     return np.sqrt(gx ** 2 + gy ** 2)
+ 
+ 
+-def patch_stats(images, cell=8):
+-    """칸마다 색과 질감을 잼. (n, 256, 256, 3) uint8 -> (n, 256/cell, 256/cell, 8).
++def _mean_std(x, cell):
++    """(n, H, W, c) -> 칸마다 평균 (n, h, w, c) 과 표준편차 (n, h, w, c)."""
++    mean = pool(x, cell)
++    std = np.sqrt(np.maximum(pool(x ** 2, cell) - mean ** 2, 0))
++    return mean, std
++
++
++def hsv(x):
++    """(n, H, W, 3) RGB [0, 1] -> (n, H, W, 4) [s·cos h, s·sin h, s, v].
++
++    색상 h 는 0 과 1 이 같은 빨강인 원형 값이라 그대로 평균하면 깨짐.
++    그래서 채도 s 를 반지름으로 한 (cos, sin) 좌표로 바꿈. 무채색(s≈0)은 원점에 모임.
++    """
++    r, g, b = x[..., 0], x[..., 1], x[..., 2]
++    v = x.max(axis=-1)
++    c = v - x.min(axis=-1)
++    s = np.where(v > 1e-6, c / np.maximum(v, 1e-6), 0)
++    safe = np.maximum(c, 1e-6)
++    h = np.where(v == r, ((g - b) / safe) % 6,
++        np.where(v == g, (b - r) / safe + 2, (r - g) / safe + 4)) / 6.0
++    h = np.where(c > 1e-6, h, 0) * 2 * np.pi
++    return np.stack([s * np.cos(h), s * np.sin(h), s, v], axis=-1).astype(np.float32)
++
++
++LBP_BINS = 10
++
++
++def lbp(gray):
++    """(n, H, W) 밝기 -> (n, H, W) 회전 불변 uniform LBP 코드 (0~9).
++
++    픽셀마다 이웃 8개가 가운데보다 밝은지(1) 어두운지(0)를 둘러 봄.
++    0/1 이 바뀌는 횟수가 2 이하면 무늬가 단순한 것(점, 모서리, 선 끝)이라 1 의 개수(0~8)를,
++    아니면 복잡한 잡무늬라 9 를 줌. 질감·표면 거칠기를 색과 상관없이 잼.
++    """
++    p = np.pad(gray, ((0, 0), (1, 1), (1, 1)), mode="edge")
++    h, w = gray.shape[1:]
++    offs = [(0, 0), (0, 1), (0, 2), (1, 2), (2, 2), (2, 1), (2, 0), (1, 0)]   # 시계 방향
++    bits = np.stack([p[:, dy:dy + h, dx:dx + w] >= gray for dy, dx in offs], axis=-1)
++    ones = bits.sum(-1)
++    trans = (bits != np.roll(bits, 1, axis=-1)).sum(-1)
++    return np.where(trans <= 2, ones, 9).astype(np.int8)
++
++
++def patch_stats(images, cell=8, extra=(), batch=64):
++    """칸마다 색과 질감을 잼. (n, 256, 256, 3) uint8 -> (n, 256/cell, 256/cell, d).
++
++    기본 8개 (d = 8)
+ 
+         0~2   RGB 평균          얼룩, 변색, 곰팡이
+         3~5   RGB 표준편차      칸 안의 얼룩덜룩함
+         6     그래디언트 평균    균열, 스크래치의 경계
+         7     그래디언트 표준편차
+ 
++    extra 에 넣으면 뒤에 이어붙임
++
++        "hsv"   8개   [s·cos h, s·sin h, s, v] 의 평균과 표준편차. 밝기와 색을 나눠 봄.
++                      "물체 전체가 조금 어두워짐", 변색처럼 RGB 로는 흐린 변화
++        "lbp"  10개   칸 안의 LBP 코드 비율 (히스토그램). 표면 무늬, 거칠기
++
+     cell 이 작을수록 작은 결함을 잡지만 잡음도 늘어남.
+     """
+-    x = np.asarray(images, dtype=np.float32) / 255.0
+-    grad = gradient(x.mean(axis=3))[..., None]
++    extra = tuple(extra)
++    unknown = set(extra) - {"hsv", "lbp"}
++    if unknown:
++        raise ValueError(f"extra 는 hsv / lbp 중에서: {sorted(unknown)}")
++    if len(images) > batch:      # 큰 배열을 한 번에 float 로 바꾸면 메모리가 모자람
++        return np.concatenate([patch_stats(images[i:i + batch], cell, extra, batch)
++                               for i in range(0, len(images), batch)])
+ 
+-    mean = pool(x, cell)
+-    std = np.sqrt(np.maximum(pool(x ** 2, cell) - mean ** 2, 0))
+-    g_mean = pool(grad, cell)
+-    g_std = np.sqrt(np.maximum(pool(grad ** 2, cell) - g_mean ** 2, 0))
+-    return np.concatenate([mean, std, g_mean, g_std], axis=3)
++    x = np.asarray(images, dtype=np.float32) / 255.0
++    gray = x.mean(axis=3)
++    grad = gradient(gray)[..., None]
++
++    mean, std = _mean_std(x, cell)
++    g_mean, g_std = _mean_std(grad, cell)
++    out = [mean, std, g_mean, g_std]
++    if "hsv" in extra:
++        out += list(_mean_std(hsv(x), cell))
++    if "lbp" in extra:
++        # 밝기 비교는 정수(R+G+B)로 함. float 평균은 계산 순서에 따라 같은 값이 미세하게 달라져
++        # 평평한 곳에서 >= 판정이 흔들림
++        codes = lbp(np.asarray(images, dtype=np.int16).sum(axis=3))
++        onehot = (codes[..., None] == np.arange(LBP_BINS)).astype(np.float32)
++        out.append(pool(onehot, cell))
++    return np.concatenate(out, axis=3)
++
++
++def stats_dim(extra=()):
++    """patch_stats 가 돌려주는 특징 수."""
++    return 8 + 8 * ("hsv" in extra) + LBP_BINS * ("lbp" in extra)
+ 
+ 
+ def upsample(grid, size=256, mode="nearest"):
+diff --git a/src/features/patches_torch.py b/src/features/patches_torch.py
+new file mode 100644
+index 0000000..bb26754
+--- /dev/null
++++ b/src/features/patches_torch.py
+@@ -0,0 +1,96 @@
++"""patches.patch_stats 의 torch 판. 결과는 같고 GPU 에서 돌아 수십 배 빠름.
++
++    patch_stats_torch(images, cell=8, extra=("hsv", "lbp"))   # numpy (n, 32, 32, d)
++
++numpy 판(patches.py)이 정의이고, 이 파일은 같은 계산을 GPU 로 옮긴 것임.
++둘이 같은지는 둘을 같은 이미지에 돌려 비교하면 됨 (차이 1e-5 이하).
++"""
++
++import numpy as np
++
++from .patches import LBP_BINS
++
++
++def _device():
++    import torch
++
++    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
++
++
++def _pool(x, cell):
++    """(b, c, H, W) -> (b, c, H/cell, W/cell) 평균."""
++    import torch.nn.functional as F
++
++    return F.avg_pool2d(x, cell)
++
++
++def _mean_std(x, cell):
++    mean = _pool(x, cell)
++    std = (_pool(x * x, cell) - mean * mean).clamp_min(0).sqrt()
++    return [mean, std]
++
++
++def _gradient(gray):
++    """(b, H, W) -> (b, H, W). 가장자리 한 줄은 0 (numpy 판과 같음)."""
++    import torch
++
++    gy = torch.zeros_like(gray)
++    gx = torch.zeros_like(gray)
++    gy[:, 1:-1, :] = gray[:, 2:, :] - gray[:, :-2, :]
++    gx[:, :, 1:-1] = gray[:, :, 2:] - gray[:, :, :-2]
++    return (gx * gx + gy * gy).sqrt()
++
++
++def _hsv(x):
++    """(b, 3, H, W) RGB -> (b, 4, H, W) [s·cos h, s·sin h, s, v]."""
++    import torch
++
++    r, g, b = x[:, 0], x[:, 1], x[:, 2]
++    v = x.max(dim=1).values
++    c = v - x.min(dim=1).values
++    s = torch.where(v > 1e-6, c / v.clamp_min(1e-6), torch.zeros_like(v))
++    safe = c.clamp_min(1e-6)
++    h = torch.where(v == r, torch.remainder((g - b) / safe, 6),
++        torch.where(v == g, (b - r) / safe + 2, (r - g) / safe + 4)) / 6.0
++    h = torch.where(c > 1e-6, h, torch.zeros_like(h)) * (2 * np.pi)
++    return torch.stack([s * torch.cos(h), s * torch.sin(h), s, v], dim=1)
++
++
++def _lbp(gray):
++    """(b, H, W) -> (b, H, W) 회전 불변 uniform LBP 코드 0~9."""
++    import torch
++    import torch.nn.functional as F
++
++    h, w = gray.shape[1:]
++    p = F.pad(gray[:, None].float(), (1, 1, 1, 1), mode="replicate")[:, 0].to(gray.dtype)
++    offs = [(0, 0), (0, 1), (0, 2), (1, 2), (2, 2), (2, 1), (2, 0), (1, 0)]
++    bits = torch.stack([p[:, dy:dy + h, dx:dx + w] >= gray for dy, dx in offs], dim=-1)
++    ones = bits.sum(-1)
++    trans = (bits != torch.roll(bits, 1, dims=-1)).sum(-1)
++    return torch.where(trans <= 2, ones, torch.full_like(ones, 9))
++
++
++def patch_stats_torch(images, cell=8, extra=(), batch=64):
++    """patches.patch_stats 와 같은 값. (n, 256, 256, 3) uint8 -> numpy (n, h, w, d) float32."""
++    import torch
++
++    extra = tuple(extra)
++    unknown = set(extra) - {"hsv", "lbp"}
++    if unknown:
++        raise ValueError(f"extra 는 hsv / lbp 중에서: {sorted(unknown)}")
++    dev = _device()
++    out = []
++    with torch.no_grad():
++        for i in range(0, len(images), batch):
++            raw = torch.from_numpy(np.ascontiguousarray(images[i:i + batch])).to(dev)
++            x = (raw.float() / 255.0).permute(0, 3, 1, 2).contiguous()   # (b, 3, H, W)
++            gray = x.mean(dim=1)
++            parts = _mean_std(x, cell) + _mean_std(_gradient(gray)[:, None], cell)
++            if "hsv" in extra:
++                parts += _mean_std(_hsv(x), cell)
++            if "lbp" in extra:
++                codes = _lbp(raw.to(torch.int16).sum(dim=3))      # 정수 밝기 (numpy 판과 같음)
++                onehot = torch.nn.functional.one_hot(codes.long(), LBP_BINS)
++                parts.append(_pool(onehot.permute(0, 3, 1, 2).float(), cell))
++            out.append(torch.cat(parts, dim=1).permute(0, 2, 3, 1).cpu().numpy())
++    return np.concatenate(out)
+diff --git a/src/padim.py b/src/padim.py
+new file mode 100644
+index 0000000..251593c
+--- /dev/null
++++ b/src/padim.py
+@@ -0,0 +1,244 @@
++"""PaDiM (Defard et al., 2020) 베이스라인.
++
++정상 이미지에서 사전학습 ResNet18 의 패치 특징을 뽑고, 격자 위치마다 다변량 가우시안
++(평균 mu, 공분산 Sigma)을 맞춤. 테스트 패치가 같은 위치의 가우시안에서 얼마나 먼지를
++마할라노비스 거리로 재서 이상 맵으로 씀.
++
++    특징      layer1(64ch, 64x64 -> 32x32 평균풀링) + layer2(128ch, 32x32)
++              + layer3(256ch, 16x16 -> 32x32 업샘플) = 448ch 중 무작위 d 개
++    가우시안   위치(32x32 = 1024)마다 mu (d,), Sigma (d, d) + eps*I
++    맵        sqrt(마할라노비스^2) -> 256x256 bilinear -> 가우시안 블러(sigma=4)
++    점수      맵 최댓값
++
++원 논문은 64x64 격자를 쓰지만 카테고리 38개 x 64*64*d*d 공분산은 저장 용량이 너무 커서
++32x32 로 줄임. 정밀도 행렬(Sigma^-1)을 float16 으로 저장함 (d=100 이면 카테고리당 약 20MB).
++
++학습은 역전파 없이 통계만 내므로 CPU 로 돌아감.
++"""
++
++import json
++
++import numpy as np
++
++from .features.backbone import MEAN, STD, resnet
++from .features.patches import blur, upsample
++from .paths import ARTIFACTS
++
++FOLDER = ARTIFACTS / "padim"
++CHANNELS = 64 + 128 + 256       # ResNet18 layer1 + layer2 + layer3
++GRID = 32
++
++_NET = None
++
++
++def device():
++    """GPU 가 있으면 cuda, 없으면 cpu. 채점 환경에 GPU 가 없어도 그대로 돌아감."""
++    import torch
++
++    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
++
++
++def _net():
++    """ResNet18 은 무거우니 한 번만 만들어 모든 카테고리가 같이 씀."""
++    global _NET
++    if _NET is None:
++        _NET = resnet().to(device())
++    return _NET
++
++
++def extract(images, idx, batch=64):
++    """(n, 256, 256, 3) uint8 -> (n, 1024, d) float32 torch 텐서 (device() 위).
++
++    idx 는 448 채널 중 고를 채널. 정규화도 GPU 에서 함.
++    """
++    import torch
++    import torch.nn.functional as F
++
++    dev = device()
++    net = _net()
++    idx_t = torch.as_tensor(idx, dtype=torch.long, device=dev)
++    mean = torch.as_tensor(MEAN, device=dev)
++    std = torch.as_tensor(STD, device=dev)
++    out = []
++    with torch.no_grad():
++        for i in range(0, len(images), batch):
++            x = torch.from_numpy(np.ascontiguousarray(images[i:i + batch])).to(dev)
++            x = ((x.float() / 255.0 - mean) / std).permute(0, 3, 1, 2).contiguous()
++            x = net.maxpool(net.relu(net.bn1(net.conv1(x))))
++            l1 = net.layer1(x)                       # (b, 64, 64, 64)
++            l2 = net.layer2(l1)                      # (b, 128, 32, 32)
++            l3 = net.layer3(l2)                      # (b, 256, 16, 16)
++            f = torch.cat([
++                F.avg_pool2d(l1, 2),
++                l2,
++                F.interpolate(l3, size=(GRID, GRID), mode="bilinear", align_corners=False),
++            ], dim=1)[:, idx_t]                      # (b, d, 32, 32)
++            out.append(f.flatten(2).permute(0, 2, 1))   # (b, 1024, d)
++    return torch.cat(out)
++
++
++class PaDiM:
++    """위치별 다변량 가우시안.
++
++    Args:
++        d: 448 채널 중 무작위로 남길 채널 수. 원 논문 R18 은 100.
++        eps: 공분산 대각에 더하는 정칙화 값.
++        sigma: 맵 가우시안 블러 세기(px).
++        seed: 채널 선택 시드.
++        stats: None 이면 ResNet 특징만 씀 (베이스라인). () 이면 patch_stats 8개를,
++            ("hsv", "lbp") 처럼 주면 색·질감 특징을 더해 위치마다 d + 8~26 차원 가우시안을 맞춤.
++            patch_stats(cell=8) 도 32x32 격자라 위치가 그대로 맞음. train 기준으로 표준화함
++            (eps 정칙화가 단위에 영향을 받아서, 값이 작은 색 특징이 묻히지 않게).
++    """
++
++    def __init__(self, d=100, eps=0.01, sigma=4.0, seed=0, stats=None):
++        self.d, self.eps, self.sigma, self.seed = d, eps, sigma, seed
++        self.stats = None if stats is None else tuple(stats)
++        self.idx = np.sort(np.random.default_rng(seed).choice(CHANNELS, d, replace=False))
++        self.threshold = None
++        self._dev = None                                        # GPU 에 올린 mu, prec
++
++    def _features(self, images, stats=None):
++        """(n, P, d) 또는 stats 를 쓰면 (n, P, d + ds). stats 는 미리 계산한 값을 넘겨도 됨."""
++        import torch
++
++        f = extract(images, self.idx)
++        if self.stats is None:
++            return f
++        from .patchcore import stats_patches
++
++        s = stats_patches(images, self.stats) if stats is None else stats
++        s = (torch.from_numpy(s).to(f.device) - torch.from_numpy(self.s_mu).to(f.device))             / torch.from_numpy(self.s_sd).to(f.device)
++        return torch.cat([f, s], dim=2)
++
++    def fit(self, images, chunk=256):
++        import torch
++
++        stats = None
++        if self.stats is not None:
++            from .patchcore import stats_patches
++
++            stats = stats_patches(images, self.stats)
++            flat = stats.reshape(-1, stats.shape[-1])
++            self.s_mu = flat.mean(0).astype(np.float32)
++            self.s_sd = (flat.std(0) + 1e-6).astype(np.float32)
++
++        with torch.no_grad():
++            f = self._features(images, stats)                    # (n, P, D) on device
++            del stats
++            n, D = f.shape[0], f.shape[2]
++            mu = f.mean(0)                                       # (P, D)
++            # 공분산은 float64 로 조금씩 쌓음. 한 번에 하면 GPU 메모리가 모자람
++            cov = torch.zeros(f.shape[1], D, D, dtype=torch.float64, device=f.device)
++            for i in range(0, n, chunk):
++                c = (f[i:i + chunk] - mu).double()
++                cov += torch.einsum("npi,npj->pij", c, c)
++            cov = cov / (n - 1) + self.eps * torch.eye(D, dtype=cov.dtype, device=f.device)
++            self.mu = mu.cpu().numpy().astype(np.float32)
++            self.prec = torch.linalg.inv(cov).float().cpu().numpy()  # (P, d, d)
++        self._dev = None
++        return self
++
++    def _params(self):
++        import torch
++
++        if self._dev is None:
++            dev = device()
++            self._dev = (torch.from_numpy(self.mu).to(dev),
++                         torch.from_numpy(self.prec.astype(np.float32)).to(dev))
++        return self._dev
++
++    def score_map(self, images):
++        import torch
++
++        mu, prec = self._params()
++        with torch.no_grad():
++            diff = self._features(images) - mu                   # (n, P, D)
++            m = torch.einsum("npi,pij,npj->np", diff, prec, diff)   # 마할라노비스^2
++            grid = m.clamp_min(0).sqrt().reshape(-1, GRID, GRID).cpu().numpy()
++        maps = upsample(grid, mode="bilinear")
++        return blur(maps, self.sigma) if self.sigma else maps
++
++    def score(self, images):
++        m = self.score_map(images)
++        return m.reshape(len(m), -1).max(axis=1)
++
++    # ------------------------------------------------------------ 저장과 불러오기
++
++    def config(self):
++        cfg = {"d": self.d, "eps": self.eps, "sigma": self.sigma, "seed": self.seed}
++        if self.stats is not None:
++            cfg["stats"] = list(self.stats)
++        return cfg
++
++    def save(self, folder):
++        folder.mkdir(parents=True, exist_ok=True)
++        extra = {} if self.stats is None else {"s_mu": self.s_mu, "s_sd": self.s_sd}
++        np.savez(folder / "padim.npz", mu=self.mu.astype(np.float16),
++                 prec=self.prec.astype(np.float16), idx=self.idx, **extra)
++        (folder / "config.json").write_text(json.dumps(self.config()))
++
++    @classmethod
++    def load(cls, folder):
++        cfg = json.loads((folder / "config.json").read_text())
++        m = cls(**cfg)
++        z = np.load(folder / "padim.npz")
++        m.mu = z["mu"].astype(np.float32)
++        m.prec = z["prec"].astype(np.float32)
++        m.idx = z["idx"]
++        if m.stats is not None:
++            m.s_mu, m.s_sd = z["s_mu"], z["s_sd"]
++        thr = folder / "threshold.json"
++        if thr.exists():
++            m.threshold = float(json.loads(thr.read_text())["threshold"])
++        return m
++
++
++def best_f1_threshold(scores, labels):
++    """val 점수에서 F1 이 가장 높은 임계값. 같은 F1 이면 가운데 값을 씀."""
++    scores, labels = np.asarray(scores, float), np.asarray(labels, int)
++    cand = np.unique(scores)
++    best, best_thr = -1.0, float(cand[-1])
++    for t in cand:
++        p = scores >= t
++        tp = int((p & (labels == 1)).sum())
++        f1 = 2 * tp / (p.sum() + labels.sum()) if tp else 0.0
++        if f1 > best + 1e-12:
++            best, best_thr = f1, float(t)
++    # 경계에 딱 붙이지 않도록 바로 아래 점수와의 중간을 씀
++    below = cand[cand < best_thr]
++    thr = (best_thr + below[-1]) / 2 if len(below) else best_thr
++    return float(thr), float(best)
++
++
++def calibrate(category, data=None, batch=64):
++    """val 점수로 F1 최대 임계값을 정해 artifacts/padim/<category>/threshold.json 에 저장.
++
++    val 은 임계값을 정하는 데만 쓰고 가우시안에는 넣지 않음 (README 규칙).
++    """
++    from .data import Dataset
++    from .evaluate import infer
++
++    folder = FOLDER / category
++    model = PaDiM.load(folder)
++    cat = Dataset(data, [category]).category(category)
++    scores = np.concatenate([infer(model, x, batch)[1] for _, x in cat.batches(cat.val, batch)])
++    thr, f1 = best_f1_threshold(scores, cat.val.is_anomaly.to_numpy())
++    (folder / "threshold.json").write_text(json.dumps({"threshold": thr, "val_f1": f1}))
++    return thr, f1
++
++
++if __name__ == "__main__":
++    # python -m src.padim [--data src/Dataset] [--categories agri_01 ...]
++    #   학습된 PaDiM 마다 val 로 F1 최대 임계값을 정해 저장함
++    import argparse
++
++    from .data import Dataset
++
++    ap = argparse.ArgumentParser(description="PaDiM 임계값 보정 (val F1 최대)")
++    ap.add_argument("--data")
++    ap.add_argument("--categories", nargs="+")
++    args = ap.parse_args()
++    for name in args.categories or Dataset(args.data).categories:
++        thr, f1 = calibrate(name, args.data)
++        print(f"  {name:20} threshold {thr:.3f}  val F1 {f1:.3f}", flush=True)
+diff --git a/src/patchcore.py b/src/patchcore.py
+new file mode 100644
+index 0000000..b5044c5
+--- /dev/null
++++ b/src/patchcore.py
+@@ -0,0 +1,243 @@
++"""PatchCore (Roth et al., 2022). 팀원 코드 없이 example/sample_model.py 를 키워 만듦.
++
++sample_model.py 는 칸마다 patch_stats(색·질감 8개)를 메모리뱅크에 모아 두고, 테스트 칸마다
++가장 가까운 정상 칸까지의 거리를 점수로 씀. 2_modeling.ipynb 8장의 안내대로 이 특징을
++ResNet 특징으로 바꾸고, 메모리뱅크를 coreset 으로 줄이면 PatchCore 가 됨.
++
++    특징      ResNet18 layer2(128ch, 32x32) + layer3(256ch, 16x16 -> 32x32) = 384ch
++              3x3 이웃 평균(locally aware patch). 칸 하나가 주변까지 담음
++              + (선택) patch_stats 색·질감 특징 (features 설정 참고)
++    메모리뱅크 정상 train 칸 전부 (카테고리당 약 100만 개) 에서 greedy coreset 으로 1만 개
++    맵        칸마다 최근접 정상 칸까지의 거리 -> 256x256 bilinear -> 가우시안 블러(sigma=4)
++    점수      맵 최댓값
++
++PaDiM 과 달리 위치마다 따로 보지 않고 모든 위치의 정상 칸과 비교함. 그래서 물체의 위치나
++방향이 제각각인 카테고리(커피콩 등)에서 유리할 수 있음.
++
++특징 조합 (cnn, stats)
++
++    cnn=True,  stats=None              원래 PatchCore
++    cnn=False, stats=()                sample_model.py 와 같은 patch_stats 8개
++    cnn=False, stats=("hsv", "lbp")    patch_stats + HSV 색 + LBP 질감 26개
++    cnn=True,  stats=("hsv", "lbp")    ResNet 384 + 색·질감 26개
++
++stats 는 train 기준으로 표준화한 뒤, cnn 과 같이 쓸 때는 블록 전체 분산이 cnn 블록의
++stats_weight 배가 되도록 크기를 맞춤. 384 대 26 이라 그냥 붙이면 색·질감이 묻히고,
++표준화만 하면 단위가 다른 두 블록이 거리에서 제멋대로 섞임.
++"""
++
++import json
++
++import numpy as np
++
++from .features.patches import blur, upsample
++from .features.patches_torch import patch_stats_torch
++from .padim import GRID, _net, device
++from .paths import ARTIFACTS
++
++FOLDER = ARTIFACTS / "patchcore"
++
++
++def cnn_patches(images, agg=3, batch=64):
++    """(n, 256, 256, 3) uint8 -> (n, 1024, 384) float32 torch 텐서 (device() 위).
++
++    layer2 + layer3 를 32x32 로 맞춰 이어붙이고 agg x agg 이웃 평균을 냄.
++    """
++    import torch
++    import torch.nn.functional as F
++
++    from .features.backbone import MEAN, STD
++
++    dev = device()
++    net = _net()
++    mean = torch.as_tensor(MEAN, device=dev)
++    std = torch.as_tensor(STD, device=dev)
++    out = []
++    with torch.no_grad():
++        for i in range(0, len(images), batch):
++            x = torch.from_numpy(np.ascontiguousarray(images[i:i + batch])).to(dev)
++            x = ((x.float() / 255.0 - mean) / std).permute(0, 3, 1, 2).contiguous()
++            x = net.maxpool(net.relu(net.bn1(net.conv1(x))))
++            l2 = net.layer2(net.layer1(x))           # (b, 128, 32, 32)
++            l3 = net.layer3(l2)                      # (b, 256, 16, 16)
++            f = torch.cat([l2, F.interpolate(l3, size=(GRID, GRID), mode="bilinear",
++                                             align_corners=False)], dim=1)
++            if agg > 1:
++                f = F.avg_pool2d(f, agg, stride=1, padding=agg // 2, count_include_pad=False)
++            out.append(f.flatten(2).permute(0, 2, 1))   # (b, 1024, 384)
++    return torch.cat(out)
++
++
++def stats_patches(images, extra=()):
++    """(n, 256, 256, 3) uint8 -> (n, 1024, d) float32 numpy. patch_stats 를 32x32 격자로.
++
++    계산은 patch_stats 의 torch 판(GPU)으로 함. 값은 numpy 판과 같음.
++    """
++    f = patch_stats_torch(images, cell=256 // GRID, extra=extra)
++    return f.reshape(len(f), GRID * GRID, -1).astype(np.float32)
++
++
++def greedy_coreset(x, k, proj=128, candidates=200_000, seed=0):
++    """x (N, d) 에서 k 개를 k-center greedy 로 고름. 고른 번호 (k,) 를 돌려줌.
++
++    이미 고른 점들에서 가장 먼 점을 하나씩 더함. 정상 칸의 다양한 모양을 골고루 남김.
++    속도 때문에
++      - 무작위 사영으로 proj 차원에서 거리를 잼 (원 논문과 같음)
++      - (선택) 후보를 무작위 candidates 개로 먼저 줄임. mech_04 에서 전부(0.825) 대비
++        50만 개 0.815~0.819, 20만 개 0.769~0.794 로 떨어지고 시간 이득은 작아서 기본은 전부
++      - 고른 번호를 GPU 에 둠. 한 번 고를 때마다 CPU 로 가져오면 그때마다 기다려서 느림
++    """
++    import torch
++
++    g = torch.Generator(device="cpu").manual_seed(seed)
++    pool = torch.arange(len(x))
++    if candidates and len(x) > candidates:
++        pool = torch.randperm(len(x), generator=g)[:candidates]
++        x = x[pool.to(x.device)]
++    if x.shape[1] > proj:
++        w = torch.randn(x.shape[1], proj, generator=g).to(x.device, x.dtype) / proj ** 0.5
++        x = x @ w
++    n = len(x)
++    k = min(k, n)
++    picked = torch.empty(k, dtype=torch.long, device=x.device)
++    cur = torch.randint(n, (1,), generator=g).to(x.device)[0]
++    dist = torch.full((n,), float("inf"), device=x.device)
++    for i in range(k):
++        picked[i] = cur
++        dist = torch.minimum(dist, ((x - x[cur]) ** 2).sum(1))
++        cur = dist.argmax()
++    return pool[picked.cpu()].numpy()
++
++
++class PatchCore:
++    """패치 메모리뱅크 + 최근접 이웃.
++
++    Args:
++        cnn: ResNet 특징을 쓸지.
++        stats: None 이면 patch_stats 를 안 씀. () 이면 기본 8개, ("hsv", "lbp") 처럼 추가 가능.
++        stats_weight: cnn 과 같이 쓸 때 stats 블록 분산 / cnn 블록 분산.
++        agg: cnn 특징의 이웃 평균 크기. 1 이면 안 함.
++        coreset: 메모리뱅크로 남길 비율.
++        max_bank: 메모리뱅크 최대 크기.
++        candidates: coreset 을 고를 후보 칸 수 (무작위). 0 이면 train 칸 전부.
++        sigma: 맵 가우시안 블러 세기(px).
++    """
++
++    def __init__(self, cnn=True, stats=None, stats_weight=0.25, agg=3, coreset=0.01,
++                 max_bank=20000, candidates=0, sigma=4.0, seed=0):
++        if not cnn and stats is None:
++            raise ValueError("cnn 과 stats 중 하나는 써야 함")
++        self.cnn, self.stats, self.stats_weight = cnn, None if stats is None else tuple(stats), stats_weight
++        self.agg, self.coreset, self.max_bank, self.sigma, self.seed = agg, coreset, max_bank, sigma, seed
++        self.candidates = candidates
++        self.threshold = None
++        self._dev = None
++
++    # ------------------------------------------------------------ 특징
++
++    def _features(self, images, stats=None):
++        """(n, 256, 256, 3) -> (n, 1024, D) torch 텐서. 표준화·크기 맞춤까지 함.
++
++        stats 에 미리 계산한 stats_patches 결과를 넘기면 다시 계산하지 않음.
++        """
++        import torch
++
++        parts = []
++        if self.cnn:
++            parts.append(cnn_patches(images, self.agg))
++        if self.stats is not None:
++            s = stats_patches(images, self.stats) if stats is None else stats
++            s = torch.from_numpy(s).to(device())
++            mu, scale = self._stats_norm()
++            parts.append((s - mu) * scale)
++        return torch.cat(parts, dim=2) if len(parts) > 1 else parts[0]
++
++    def _stats_norm(self):
++        import torch
++
++        dev = device()
++        return (torch.from_numpy(self.s_mu).to(dev), torch.from_numpy(self.s_scale).to(dev))
++
++    def fit(self, images):
++        import torch
++
++        stats = None
++        if self.stats is not None:
++            stats = stats_patches(images, self.stats)
++            s = stats.reshape(-1, stats.shape[-1])
++            self.s_mu = s.mean(0).astype(np.float32)
++            sd = s.std(0) + 1e-6
++            scale = 1.0 / sd
++            if self.cnn:
++                c = cnn_patches(images[:min(len(images), 200)], self.agg)
++                cnn_var = float(c.reshape(-1, c.shape[-1]).var(0).sum())
++                scale = scale * np.sqrt(self.stats_weight * cnn_var / s.shape[1])
++                del c
++            self.s_scale = scale.astype(np.float32)
++
++        with torch.no_grad():
++            f = self._features(images, stats)
++            del stats
++            f = f.reshape(-1, f.shape[-1])                       # (N, D)
++            k = int(min(self.max_bank, max(1, round(len(f) * self.coreset))))
++            idx = greedy_coreset(f, k, candidates=self.candidates, seed=self.seed)
++            self.bank = f[torch.from_numpy(idx).to(f.device)].cpu().numpy().astype(np.float32)
++        self._dev = None
++        if torch.cuda.is_available():
++            torch.cuda.empty_cache()
++        return self
++
++    # ------------------------------------------------------------ 점수
++
++    def _bank(self):
++        import torch
++
++        if self._dev is None:
++            self._dev = torch.from_numpy(self.bank).to(device())
++        return self._dev
++
++    def score_map(self, images, chunk=4096):
++        import torch
++
++        bank = self._bank()
++        with torch.no_grad():
++            f = self._features(images)
++            n = f.shape[0]
++            q = f.reshape(-1, f.shape[-1])
++            d = torch.empty(len(q), device=q.device)
++            for i in range(0, len(q), chunk):
++                d[i:i + chunk] = torch.cdist(q[i:i + chunk], bank).min(1).values
++            grid = d.reshape(n, GRID, GRID).cpu().numpy()
++        maps = upsample(grid, mode="bilinear")
++        return blur(maps, self.sigma) if self.sigma else maps
++
++    def score(self, images):
++        m = self.score_map(images)
++        return m.reshape(len(m), -1).max(axis=1)
++
++    # ------------------------------------------------------------ 저장과 불러오기
++
++    def config(self):
++        return {"cnn": self.cnn, "stats": None if self.stats is None else list(self.stats),
++                "stats_weight": self.stats_weight, "agg": self.agg, "coreset": self.coreset,
++                "max_bank": self.max_bank, "candidates": self.candidates, "sigma": self.sigma, "seed": self.seed}
++
++    def save(self, folder):
++        folder.mkdir(parents=True, exist_ok=True)
++        arrays = {"bank": self.bank.astype(np.float16)}
++        if self.stats is not None:
++            arrays.update(s_mu=self.s_mu, s_scale=self.s_scale)
++        np.savez(folder / "patchcore.npz", **arrays)
++        (folder / "config.json").write_text(json.dumps(self.config()))
++
++    @classmethod
++    def load(cls, folder):
++        m = cls(**json.loads((folder / "config.json").read_text()))
++        z = np.load(folder / "patchcore.npz")
++        m.bank = z["bank"].astype(np.float32)
++        if m.stats is not None:
++            m.s_mu, m.s_scale = z["s_mu"], z["s_scale"]
++        thr = folder / "threshold.json"
++        if thr.exists():
++            m.threshold = float(json.loads(thr.read_text())["threshold"])
++        return m

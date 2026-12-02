@@ -26,3 +26,15 @@ torchvision = [{ index = "pytorch-cu126", marker = "sys_platform != 'darwin'" }]
 name = "pytorch-cu126"
 url = "https://download.pytorch.org/whl/cu126"
 explicit = true
+
+[dependency-groups]
+clip = [
+    "open-clip-torch>=4.2.2",
+]
+gen = [
+    "accelerate>=1.16.0",
+    "diffusers>=0.43.0",
+    "opencv-python>=5.1.0.95",
+    "peft>=0.22.0",
+    "transformers>=5.23.0",
+]

@@ -2,6 +2,7 @@
 
     pool(x, k)              (n, H, W, c) -> (n, H/k, W/k, c) 평균 풀링
     patch_stats(images)     (n, 256, 256, 3) -> (n, 32, 32, 8) 칸마다 색·질감
+                            extra=("hsv", "lbp") 로 HSV 색, LBP 질감을 더 붙임 (d = 26)
     upsample(grid)          (n, h, w) -> (n, 256, 256) 원본 해상도로
     blur(maps, sigma)       맵을 부드럽게
 
@@ -27,24 +28,96 @@ def gradient(gray):
     return np.sqrt(gx ** 2 + gy ** 2)
 
 
-def patch_stats(images, cell=8):
-    """칸마다 색과 질감을 잼. (n, 256, 256, 3) uint8 -> (n, 256/cell, 256/cell, 8).
+def _mean_std(x, cell):
+    """(n, H, W, c) -> 칸마다 평균 (n, h, w, c) 과 표준편차 (n, h, w, c)."""
+    mean = pool(x, cell)
+    std = np.sqrt(np.maximum(pool(x ** 2, cell) - mean ** 2, 0))
+    return mean, std
+
+
+def hsv(x):
+    """(n, H, W, 3) RGB [0, 1] -> (n, H, W, 4) [s·cos h, s·sin h, s, v].
+
+    색상 h 는 0 과 1 이 같은 빨강인 원형 값이라 그대로 평균하면 깨짐.
+    그래서 채도 s 를 반지름으로 한 (cos, sin) 좌표로 바꿈. 무채색(s≈0)은 원점에 모임.
+    """
+    r, g, b = x[..., 0], x[..., 1], x[..., 2]
+    v = x.max(axis=-1)
+    c = v - x.min(axis=-1)
+    s = np.where(v > 1e-6, c / np.maximum(v, 1e-6), 0)
+    safe = np.maximum(c, 1e-6)
+    h = np.where(v == r, ((g - b) / safe) % 6,
+        np.where(v == g, (b - r) / safe + 2, (r - g) / safe + 4)) / 6.0
+    h = np.where(c > 1e-6, h, 0) * 2 * np.pi
+    return np.stack([s * np.cos(h), s * np.sin(h), s, v], axis=-1).astype(np.float32)
+
+
+LBP_BINS = 10
+
+
+def lbp(gray):
+    """(n, H, W) 밝기 -> (n, H, W) 회전 불변 uniform LBP 코드 (0~9).
+
+    픽셀마다 이웃 8개가 가운데보다 밝은지(1) 어두운지(0)를 둘러 봄.
+    0/1 이 바뀌는 횟수가 2 이하면 무늬가 단순한 것(점, 모서리, 선 끝)이라 1 의 개수(0~8)를,
+    아니면 복잡한 잡무늬라 9 를 줌. 질감·표면 거칠기를 색과 상관없이 잼.
+    """
+    p = np.pad(gray, ((0, 0), (1, 1), (1, 1)), mode="edge")
+    h, w = gray.shape[1:]
+    offs = [(0, 0), (0, 1), (0, 2), (1, 2), (2, 2), (2, 1), (2, 0), (1, 0)]   # 시계 방향
+    bits = np.stack([p[:, dy:dy + h, dx:dx + w] >= gray for dy, dx in offs], axis=-1)
+    ones = bits.sum(-1)
+    trans = (bits != np.roll(bits, 1, axis=-1)).sum(-1)
+    return np.where(trans <= 2, ones, 9).astype(np.int8)
+
+
+def patch_stats(images, cell=8, extra=(), batch=64):
+    """칸마다 색과 질감을 잼. (n, 256, 256, 3) uint8 -> (n, 256/cell, 256/cell, d).
+
+    기본 8개 (d = 8)
 
         0~2   RGB 평균          얼룩, 변색, 곰팡이
         3~5   RGB 표준편차      칸 안의 얼룩덜룩함
         6     그래디언트 평균    균열, 스크래치의 경계
         7     그래디언트 표준편차
 
+    extra 에 넣으면 뒤에 이어붙임
+
+        "hsv"   8개   [s·cos h, s·sin h, s, v] 의 평균과 표준편차. 밝기와 색을 나눠 봄.
+                      "물체 전체가 조금 어두워짐", 변색처럼 RGB 로는 흐린 변화
+        "lbp"  10개   칸 안의 LBP 코드 비율 (히스토그램). 표면 무늬, 거칠기
+
     cell 이 작을수록 작은 결함을 잡지만 잡음도 늘어남.
     """
-    x = np.asarray(images, dtype=np.float32) / 255.0
-    grad = gradient(x.mean(axis=3))[..., None]
+    extra = tuple(extra)
+    unknown = set(extra) - {"hsv", "lbp"}
+    if unknown:
+        raise ValueError(f"extra 는 hsv / lbp 중에서: {sorted(unknown)}")
+    if len(images) > batch:      # 큰 배열을 한 번에 float 로 바꾸면 메모리가 모자람
+        return np.concatenate([patch_stats(images[i:i + batch], cell, extra, batch)
+                               for i in range(0, len(images), batch)])
 
-    mean = pool(x, cell)
-    std = np.sqrt(np.maximum(pool(x ** 2, cell) - mean ** 2, 0))
-    g_mean = pool(grad, cell)
-    g_std = np.sqrt(np.maximum(pool(grad ** 2, cell) - g_mean ** 2, 0))
-    return np.concatenate([mean, std, g_mean, g_std], axis=3)
+    x = np.asarray(images, dtype=np.float32) / 255.0
+    gray = x.mean(axis=3)
+    grad = gradient(gray)[..., None]
+
+    mean, std = _mean_std(x, cell)
+    g_mean, g_std = _mean_std(grad, cell)
+    out = [mean, std, g_mean, g_std]
+    if "hsv" in extra:
+        out += list(_mean_std(hsv(x), cell))
+    if "lbp" in extra:
+        # 밝기 비교는 정수(R+G+B)로 함. float 평균은 계산 순서에 따라 같은 값이 미세하게 달라져
+        # 평평한 곳에서 >= 판정이 흔들림
+        codes = lbp(np.asarray(images, dtype=np.int16).sum(axis=3))
+        onehot = (codes[..., None] == np.arange(LBP_BINS)).astype(np.float32)
+        out.append(pool(onehot, cell))
+    return np.concatenate(out, axis=3)
+
+
+def stats_dim(extra=()):
+    """patch_stats 가 돌려주는 특징 수."""
+    return 8 + 8 * ("hsv" in extra) + LBP_BINS * ("lbp" in extra)
 
 
 def upsample(grid, size=256, mode="nearest"):
